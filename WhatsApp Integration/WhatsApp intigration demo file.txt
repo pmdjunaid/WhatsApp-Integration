@@ -1,0 +1,310 @@
+File 1: MySQL Schema for Products
+-- Drop table if it exists to allow fresh creation
+DROP TABLE IF EXISTS `products`;
+
+-- Table for storing product catalog data (synced from Google Sheets)
+CREATE TABLE `products` (
+    `id` INT AUTO_INCREMENT PRIMARY KEY,
+    `product_name` VARCHAR(255) NOT NULL UNIQUE,
+    `product_key` VARCHAR(50) UNIQUE, -- Used for simple searching (e.g., 'NaCl')
+    `price_usd` DECIMAL(10, 2) NOT NULL,
+    `stock_quantity` INT NOT NULL DEFAULT 0,
+    `is_available` BOOLEAN NOT NULL DEFAULT 1,
+    `last_synced_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+);
+
+-- Index for fast searching by product name
+CREATE INDEX idx_product_name ON `products` (product_name);
+
+-- Index for fast searching by product key/code
+CREATE INDEX idx_product_key ON `products` (product_key);
+
+-- Sample Data (Replace with your actual synced data)
+INSERT INTO `products` (product_name, product_key, price_usd, stock_quantity, is_available) VALUES
+('Sodium Chloride', 'SALT', 12.50, 500, 1),
+('Potassium Permanganate', 'KMnO4', 45.99, 120, 1),
+('Sulfuric Acid', 'H2SO4', 78.00, 0, 0), -- Out of stock
+('Deionized Water', 'DIH2O', 5.00, 9999, 1);
+
+
+
+
+File 2: Configuration Variables (PHP)
+<?php
+// --- Database Configuration (MySQL) ---
+define('DB_SERVER', 'localhost');
+define('DB_USERNAME', 'your_db_user'); // REPLACE with your DB username
+define('DB_PASSWORD', 'your_db_password'); // REPLACE with your DB password
+define('DB_NAME', 'your_whatsapp_bot_db'); // REPLACE with your DB name
+
+// --- Meta Cloud API Configuration ---
+// Get this from your Meta Developers App Dashboard
+define('WHATSAPP_PHONE_ID', 'YOUR_WHATSAPP_PHONE_NUMBER_ID'); // REPLACE
+define('META_ACCESS_TOKEN', 'YOUR_PERMANENT_ACCESS_TOKEN'); // REPLACE (Use a system user token)
+define('VERIFY_TOKEN', 'YOUR_VERIFY_TOKEN'); // REPLACE (Choose a secure random string)
+
+// Meta API URL for sending messages
+define('META_API_URL', 'https://graph.facebook.com/v19.0/' . WHATSAPP_PHONE_ID . '/messages');
+
+// Status messages
+define('MSG_WELCOME', "Hello! I can check product availability, stock, and pricing for you. What product are you interested in?");
+define('MSG_NO_PRODUCT', "Sorry, I couldn't find a product matching '%s'. Please try a different name or key.");
+define('MSG_ORDER_PROMPT', "Great choice! How many units of %s would you like to order? Just reply with the number (e.g., '5').");
+define('MSG_ORDER_CONFIRMED', "Thank you! Your order for %d units of %s has been submitted.");
+define('MSG_OUT_OF_STOCK', "I apologize, %s is currently out of stock.");
+define('MSG_INVALID_ORDER', "I'm sorry, I couldn't process that order quantity. Please try again or type 'START' to begin a new search.");
+
+// Error logging file
+define('LOG_FILE', 'whatsapp_bot_log.txt');
+
+/**
+ * Custom logging function
+ * @param string $message The message to log
+ */
+function log_error($message) {
+    error_log(date('[Y-m-d H:i:s] ') . $message . "\n", 3, LOG_FILE);
+}
+?>
+
+
+File 3: Database Manager (PHP)
+
+<?php
+require_once 'config.php';
+
+/**
+ * Gets a MySQL connection object.
+ * @return mysqli|null The database connection object or null on failure.
+ */
+function get_db_connection() {
+    $conn = new mysqli(DB_SERVER, DB_USERNAME, DB_PASSWORD, DB_NAME);
+    if ($conn->connect_error) {
+        log_error("Database connection failed: " . $conn->connect_error);
+        return null;
+    }
+    return $conn;
+}
+
+/**
+ * Searches the database for a product by name or key.
+ * @param string $searchTerm The product name or key to search for.
+ * @return array|null The product details as an associative array, or null if not found.
+ */
+function search_product($searchTerm) {
+    $conn = get_db_connection();
+    if (!$conn) {
+        return null;
+    }
+
+    // Sanitize search term for security
+    $sanitizedTerm = "%" . $conn->real_escape_string($searchTerm) . "%";
+
+    // Query to search product name OR product key (synonym search)
+    $sql = "SELECT id, product_name, price_usd, stock_quantity, is_available FROM products 
+            WHERE product_name LIKE ? OR product_key = ? LIMIT 1";
+
+    $stmt = $conn->prepare($sql);
+    
+    // Bind parameters: 's' for string, 's' for string
+    $stmt->bind_param("ss", $sanitizedTerm, $searchTerm);
+    $stmt->execute();
+    $result = $stmt->get_result();
+
+    if ($result->num_rows > 0) {
+        $product = $result->fetch_assoc();
+        $stmt->close();
+        $conn->close();
+        return $product;
+    } else {
+        $stmt->close();
+        $conn->close();
+        return null;
+    }
+}
+
+/**
+ * Helper function to create an order record (placeholder for full implementation).
+ * In a real application, you'd add a status column and more details.
+ * @param int $productId The ID of the product.
+ * @param int $quantity The quantity ordered.
+ * @param string $whatsappId The customer's WhatsApp ID.
+ * @return bool True on success, false on failure.
+ */
+function create_order_record($productId, $quantity, $whatsappId) {
+    $conn = get_db_connection();
+    if (!$conn) return false;
+
+    // In a real application, you would have a dedicated 'orders' table.
+    // For this example, we just simulate success.
+    
+    // Example: INSERT INTO orders (product_id, quantity, customer_whatsapp_id, order_date) VALUES (?, ?, ?, NOW());
+    
+    log_error("Order successfully simulated: Product ID: $productId, Qty: $quantity, Customer: $whatsappId");
+    $conn->close();
+    return true;
+}
+?>
+
+File 4: The Main Webhook Handler (PHP)
+<?php
+require_once 'config.php';
+require_once 'db_product_manager.php';
+
+// A simple in-memory state tracker (for demonstration only). 
+// In production, use a 'sessions' table in MySQL linked to the customer's ID.
+$session_data = [];
+
+// --- 1. Webhook Verification (GET Request) ---
+if ($_SERVER['REQUEST_METHOD'] === 'GET') {
+    $mode = $_GET['hub_mode'] ?? '';
+    $token = $_GET['hub_verify_token'] ?? '';
+    $challenge = $_GET['hub_challenge'] ?? '';
+
+    if ($mode === 'subscribe' && $token === VERIFY_TOKEN) {
+        // Verification successful, send back the challenge
+        http_response_code(200);
+        echo $challenge;
+        exit;
+    } else {
+        // Verification failed
+        http_response_code(403);
+        log_error("Webhook verification failed. Token mismatch or invalid mode.");
+        exit;
+    }
+}
+
+// --- 2. Incoming Message Handler (POST Request) ---
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    // Get the incoming JSON payload
+    $input = file_get_contents('php://input');
+    $data = json_decode($input, true);
+
+    // Log the incoming data for debugging
+    log_error("Incoming Webhook Data: " . $input);
+    
+    // Check if the payload contains relevant message data
+    if (isset($data['entry'][0]['changes'][0]['value']['messages'])) {
+        
+        $messages = $data['entry'][0]['changes'][0]['value']['messages'];
+        $metadata = $data['entry'][0]['changes'][0]['value']['metadata'];
+        
+        foreach ($messages as $message) {
+            
+            $whatsapp_id = $message['from'];
+            $message_text = trim($message['text']['body'] ?? '');
+            
+            if (empty($message_text)) {
+                // Ignore messages without text content (e.g., media messages)
+                continue;
+            }
+
+            // --- State Management and Core Logic ---
+            $response_message = process_message($whatsapp_id, $message_text);
+
+            // --- Send the final message back to the customer ---
+            send_whatsapp_message($whatsapp_id, $response_message);
+        }
+    }
+    
+    // Always return a 200 OK response to Meta quickly
+    http_response_code(200);
+    exit;
+}
+
+// --- Core Message Processing Function ---
+function process_message($whatsapp_id, $message_text) {
+    global $session_data;
+    
+    // Check for "START" command to clear state
+    if (strtoupper($message_text) === 'START') {
+        unset($session_data[$whatsapp_id]);
+        return MSG_WELCOME;
+    }
+
+    // --- State 2: Awaiting Order Quantity (Post-Lookup) ---
+    if (isset($session_data[$whatsapp_id]['awaiting_quantity'])) {
+        $product = $session_data[$whatsapp_id]['awaiting_quantity'];
+        
+        // Try to parse the message as an integer quantity
+        $quantity = intval($message_text);
+
+        if ($quantity > 0 && $quantity <= $product['stock_quantity']) {
+            // Confirmation successful: Create order and clear state
+            create_order_record($product['id'], $quantity, $whatsapp_id);
+            unset($session_data[$whatsapp_id]);
+            return sprintf(MSG_ORDER_CONFIRMED, $quantity, $product['product_name']);
+        } else {
+            // Invalid quantity
+            return MSG_INVALID_ORDER;
+        }
+    }
+
+    // --- State 1: Initial Product Search ---
+    
+    // Assuming the user message is the product name (e.g., "I want Sodium Chloride")
+    // Simple heuristic: Take everything after 'I want' (optional)
+    if (stripos($message_text, 'I want') === 0) {
+        $search_term = trim(substr($message_text, strlen('I want')));
+    } else {
+        $search_term = $message_text;
+    }
+    
+    $product = search_product($search_term);
+
+    if ($product) {
+        if ($product['is_available'] && $product['stock_quantity'] > 0) {
+            
+            $details = [
+                "Product: " . $product['product_name'],
+                "Price: $" . number_format($product['price_usd'], 2),
+                "Stock: " . $product['stock_quantity'] . " units"
+            ];
+
+            // Set state to await quantity confirmation
+            $session_data[$whatsapp_id]['awaiting_quantity'] = $product;
+            
+            $response = implode("\n", $details) . "\n\n" . sprintf(MSG_ORDER_PROMPT, $product['product_name']);
+            return $response;
+            
+        } else {
+            // Product found but out of stock/unavailable
+            return sprintf(MSG_OUT_OF_STOCK, $product['product_name']);
+        }
+    } else {
+        // Product not found
+        return sprintf(MSG_NO_PRODUCT, $search_term);
+    }
+}
+
+// --- Meta API Communication Function ---
+function send_whatsapp_message($to_number, $text_message) {
+    $payload = [
+        'messaging_product' => 'whatsapp',
+        'to' => $to_number,
+        'type' => 'text',
+        'text' => ['body' => $text_message]
+    ];
+
+    $json_payload = json_encode($payload);
+
+    $ch = curl_init(META_API_URL);
+    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+    curl_setopt($ch, CURLOPT_HTTPHEADER, [
+        'Content-Type: application/json',
+        'Authorization: Bearer ' . META_ACCESS_TOKEN
+    ]);
+    curl_setopt($ch, CURLOPT_POST, true);
+    curl_setopt($ch, CURLOPT_POSTFIELDS, $json_payload);
+
+    $response = curl_exec($ch);
+    $http_code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+
+    if ($http_code != 200) {
+        log_error("Meta API Error! HTTP Code: $http_code | Response: $response | Payload: $json_payload");
+    } else {
+        log_error("Message sent successfully to $to_number. Response: $response");
+    }
+
+    curl_close($ch);
+}
+?>
